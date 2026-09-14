@@ -38,6 +38,28 @@ fn cost(operator: &Operator) -> u64 {
     }
 }
 
+/// Extra "wasmer points" (see [`cost`]) charged per byte for bulk-memory
+/// operations (`memory.copy`, `memory.fill`, `memory.init`, `table.copy`,
+/// `table.init`), on top of the flat per-operator cost every operator
+/// already gets from [`cost`].
+///
+/// A flat per-operator cost alone is a gas-underpricing DoS: a `memory.copy`
+/// of 1 byte and of 1 MiB would cost the same, letting a contract move
+/// unboundedly large amounts of memory for a fixed, cheap price. This makes
+/// bulk-memory ops at least as expensive per byte as the equivalent
+/// byte-by-byte copy loop already allowed today (roughly
+/// `local.get`+`local.get`+`i32.load8_u`+`i32.store8`+`local.get`+`i32.const`
+/// +`i32.add`+`local.set` per byte, i.e. ~8 ordinary operators), so enabling
+/// bulk-memory never becomes a *cheaper* way to move memory than what
+/// contracts could already do.
+///
+/// See `PLAN_BN254_DETERMINISTIC` (option (a)) and upstream cosmwasm#2485.
+///
+/// Deliberately a standalone literal (not derived from `cost()`'s internal
+/// `GAS_PER_OPERATION`) so this constant is independent of the
+/// `#[hash_function]`-tracked `cost` function body: `115 * 8 = 920`.
+const BULK_MEMORY_GAS_PER_BYTE: u64 = 920;
+
 /// Use Cranelift as the compiler backend if the feature is enabled
 pub fn make_compiler_config() -> impl CompilerConfig + Into<Engine> {
     wasmer::Singlepass::new()
@@ -58,13 +80,19 @@ pub fn make_runtime_engine(memory_limit: Option<Size>) -> Engine {
 /// Creates an Engine with a compiler attached. Use this when compiling Wasm to a module.
 pub fn make_compiling_engine(memory_limit: Option<Size>) -> Engine {
     let gas_limit = 0;
-    let deterministic = Arc::new(Gatekeeper::default());
     let metering = Arc::new(Metering::new(gas_limit, cost));
+    let deterministic = Arc::new(Gatekeeper::with_metered_bulk_memory(
+        BULK_MEMORY_GAS_PER_BYTE,
+    ));
 
     let mut compiler = make_compiler_config();
     compiler.canonicalize_nans(true);
-    compiler.push_middleware(deterministic);
+    // Metering MUST be pushed before Gatekeeper: module-info transforms run
+    // in push order, and Gatekeeper's transform_module_info looks up
+    // Metering's already-exported gas globals by name to implement
+    // length-aware bulk-memory charging (see gatekeeper.rs).
     compiler.push_middleware(metering);
+    compiler.push_middleware(deterministic);
     let mut engine: Engine = compiler.into();
     if let Some(limit) = memory_limit {
         let base = BaseTunables::for_target(&Target::default());

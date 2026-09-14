@@ -1,8 +1,10 @@
-use wasmer::wasmparser::Operator;
+use std::sync::Mutex;
+use wasmer::wasmparser::{BlockType as WpTypeOrFuncType, Operator};
 use wasmer::{
-    FunctionMiddleware, LocalFunctionIndex, MiddlewareError, MiddlewareReaderState,
-    ModuleMiddleware,
+    ExportIndex, FunctionMiddleware, GlobalInit, GlobalType, LocalFunctionIndex, MiddlewareError,
+    MiddlewareReaderState, ModuleMiddleware, Mutability, Type,
 };
+use wasmer_types::{GlobalIndex, ModuleInfo};
 
 #[derive(Debug, Clone, Copy)]
 struct GatekeeperConfig {
@@ -36,12 +38,48 @@ struct GatekeeperConfig {
     allow_feature_threads: bool,
 }
 
+/// Resolved global indexes needed to charge length-aware gas for bulk-memory
+/// operations (`memory.copy`, `memory.fill`, `memory.init`, `table.copy`,
+/// `table.init`). Populated once in [`Gatekeeper::transform_module_info`] and
+/// shared (by value, since `GlobalIndex` is `Copy`) with every per-function
+/// [`FunctionGatekeeper`].
+///
+/// `remaining_points` / `points_exhausted` are the *same* globals the
+/// [`Metering`](super::metering::Metering) middleware exports
+/// (`wasmer_metering_remaining_points` / `wasmer_metering_points_exhausted`).
+/// Debiting them directly here — instead of running a separate gas pool —
+/// keeps bulk-memory byte costs fungible with all other gas, which is the
+/// economically correct behavior. This requires `Metering` to be pushed
+/// *before* `Gatekeeper` so its globals already exist by the time
+/// `Gatekeeper::transform_module_info` runs (module transforms run in push
+/// order, see `wasmer_compiler::translator::middleware::ModuleMiddlewareChain`).
+///
+/// `len_scratch` / `cost_scratch` are two extra globals owned by `Gatekeeper`
+/// itself, used purely as scratch storage: WebAssembly has no "dup" opcode,
+/// so to read the runtime length operand of a bulk-memory op without
+/// disturbing the operand stack, we pop it into `len_scratch` and push it
+/// straight back.
+#[derive(Debug, Clone, Copy)]
+struct BulkMemoryMeteringInfo {
+    remaining_points: GlobalIndex,
+    points_exhausted: GlobalIndex,
+    len_scratch: GlobalIndex,
+    cost_scratch: GlobalIndex,
+    gas_per_byte: u64,
+}
+
 /// A middleware that ensures only deterministic operations are used (i.e. no floats).
 /// It also disallows the use of Wasm features that are not explicitly enabled.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct Gatekeeper {
     config: GatekeeperConfig,
+    /// `Some(gas_per_byte)` iff bulk-memory operations are allowed with
+    /// length-aware metering (see [`Gatekeeper::with_metered_bulk_memory`]).
+    /// The resolved global indexes are filled in once `transform_module_info`
+    /// runs.
+    bulk_memory_gas_per_byte: Option<u64>,
+    bulk_memory_metering: Mutex<Option<BulkMemoryMeteringInfo>>,
 }
 
 impl Gatekeeper {
@@ -50,7 +88,44 @@ impl Gatekeeper {
     /// A custom configuration is potentially dangerous (non-final Wasm proposals, floats in SIMD operation).
     /// For this reason, only [`Gatekeeper::default()`] is public.
     fn new(config: GatekeeperConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            bulk_memory_gas_per_byte: None,
+            bulk_memory_metering: Mutex::new(None),
+        }
+    }
+
+    /// Creates a Gatekeeper that allows bulk-memory operations
+    /// (`memory.copy`/`memory.fill`/`memory.init`/`table.copy`/`table.init`)
+    /// but charges `gas_per_byte` additional "wasmer points" (the same unit
+    /// used by [`Metering`](super::metering::Metering)) per byte copied,
+    /// on top of the flat per-operator cost every operator already gets.
+    ///
+    /// This closes the gas-underpricing DoS that a *flat* per-operator cost
+    /// would otherwise create (a `memory.copy` of 1 byte and of 1 MiB would
+    /// otherwise cost the same). See upstream cosmwasm#2485 / our
+    /// `PLAN_BN254_DETERMINISTIC` doc, option (a).
+    ///
+    /// # Panics
+    /// The compiled module must also have the
+    /// [`Metering`](super::metering::Metering) middleware applied, pushed
+    /// *before* this `Gatekeeper` (see [`BulkMemoryMeteringInfo`]).
+    /// `transform_module_info` returns a `MiddlewareError` (not a panic) if
+    /// `Metering`'s exports are missing, so this is a compile-time error, not
+    /// a runtime one.
+    pub fn with_metered_bulk_memory(gas_per_byte: u64) -> Self {
+        Self {
+            config: GatekeeperConfig {
+                allow_floats: true,
+                allow_feature_bulk_memory_operations: true,
+                allow_feature_reference_types: false,
+                allow_feature_simd: false,
+                allow_feature_exception_handling: false,
+                allow_feature_threads: false,
+            },
+            bulk_memory_gas_per_byte: Some(gas_per_byte),
+            bulk_memory_metering: Mutex::new(None),
+        }
     }
 }
 
@@ -70,7 +145,68 @@ impl Default for Gatekeeper {
 impl ModuleMiddleware for Gatekeeper {
     /// Generates a `FunctionMiddleware` for a given function.
     fn generate_function_middleware(&self, _: LocalFunctionIndex) -> Box<dyn FunctionMiddleware> {
-        Box::new(FunctionGatekeeper::new(self.config))
+        let metering = *self.bulk_memory_metering.lock().unwrap();
+        Box::new(FunctionGatekeeper::new(self.config, metering))
+    }
+
+    /// Locates the `Metering` middleware's gas globals (by export name) and
+    /// allocates two scratch globals of our own. Requires `Metering` to have
+    /// already run its own `transform_module_info` — i.e. to have been
+    /// pushed onto the compiler *before* this `Gatekeeper`.
+    fn transform_module_info(&self, module_info: &mut ModuleInfo) -> Result<(), MiddlewareError> {
+        let Some(gas_per_byte) = self.bulk_memory_gas_per_byte else {
+            // Bulk memory disabled entirely (the common Gatekeeper::default()
+            // case) — nothing to wire up.
+            return Ok(());
+        };
+
+        let mut guard = self.bulk_memory_metering.lock().unwrap();
+        if guard.is_some() {
+            panic!("Gatekeeper::transform_module_info: attempting to use a `Gatekeeper` instance from multiple modules.");
+        }
+
+        let missing_metering_err = || {
+            MiddlewareError::new(
+                MIDDLEWARE_NAME,
+                "Bulk-memory metering requires the Metering middleware to be pushed before Gatekeeper."
+                    .to_string(),
+            )
+        };
+        let remaining_points = match module_info
+            .exports
+            .get("wasmer_metering_remaining_points")
+        {
+            Some(ExportIndex::Global(idx)) => *idx,
+            _ => return Err(missing_metering_err()),
+        };
+        let points_exhausted = match module_info.exports.get("wasmer_metering_points_exhausted") {
+            Some(ExportIndex::Global(idx)) => *idx,
+            _ => return Err(missing_metering_err()),
+        };
+
+        let len_scratch = module_info
+            .globals
+            .push(GlobalType::new(Type::I32, Mutability::Var));
+        module_info
+            .global_initializers
+            .push(GlobalInit::I32Const(0));
+
+        let cost_scratch = module_info
+            .globals
+            .push(GlobalType::new(Type::I64, Mutability::Var));
+        module_info
+            .global_initializers
+            .push(GlobalInit::I64Const(0));
+
+        *guard = Some(BulkMemoryMeteringInfo {
+            remaining_points,
+            points_exhausted,
+            len_scratch,
+            cost_scratch,
+            gas_per_byte,
+        });
+
+        Ok(())
     }
 }
 
@@ -78,11 +214,81 @@ impl ModuleMiddleware for Gatekeeper {
 #[non_exhaustive]
 struct FunctionGatekeeper {
     config: GatekeeperConfig,
+    /// Resolved by `Gatekeeper::transform_module_info`; always `Some` when
+    /// `config.allow_feature_bulk_memory_operations` is true (otherwise
+    /// `transform_module_info` would have returned an `Err` and compilation
+    /// would already have failed).
+    metering: Option<BulkMemoryMeteringInfo>,
 }
 
 impl FunctionGatekeeper {
-    fn new(config: GatekeeperConfig) -> Self {
-        Self { config }
+    fn new(config: GatekeeperConfig, metering: Option<BulkMemoryMeteringInfo>) -> Self {
+        Self { config, metering }
+    }
+
+    /// Injects a length-aware gas debit for a bulk-memory operator whose
+    /// runtime byte-length operand is currently on top of the Wasm value
+    /// stack (true for `memory.copy`, `memory.fill`, `memory.init`,
+    /// `table.copy`, `table.init` — all pop `(dst, src_or_val, len)` with
+    /// `len` pushed/popped last). Leaves the stack exactly as it was
+    /// afterward, so the real operator still sees `len` on top.
+    fn inject_bulk_memory_charge(&self, state: &mut MiddlewareReaderState<'_>) {
+        let Some(m) = &self.metering else {
+            // allow_feature_bulk_memory_operations was false; caller already
+            // rejected the operator before reaching here.
+            return;
+        };
+
+        state.extend(&[
+            // Duplicate `len` (top of stack) into len_scratch without
+            // disturbing the stack: pop it out, then push it straight back.
+            Operator::GlobalSet {
+                global_index: m.len_scratch.as_u32(),
+            },
+            Operator::GlobalGet {
+                global_index: m.len_scratch.as_u32(),
+            },
+            // cost_scratch = i64(len) * gas_per_byte
+            Operator::GlobalGet {
+                global_index: m.len_scratch.as_u32(),
+            },
+            Operator::I64ExtendI32U,
+            Operator::I64Const {
+                value: m.gas_per_byte as i64,
+            },
+            Operator::I64Mul,
+            Operator::GlobalSet {
+                global_index: m.cost_scratch.as_u32(),
+            },
+            // if unsigned(remaining_points) < unsigned(cost_scratch) { trap }
+            Operator::GlobalGet {
+                global_index: m.remaining_points.as_u32(),
+            },
+            Operator::GlobalGet {
+                global_index: m.cost_scratch.as_u32(),
+            },
+            Operator::I64LtU,
+            Operator::If {
+                blockty: WpTypeOrFuncType::Empty,
+            },
+            Operator::I32Const { value: 1 },
+            Operator::GlobalSet {
+                global_index: m.points_exhausted.as_u32(),
+            },
+            Operator::Unreachable,
+            Operator::End,
+            // remaining_points -= cost_scratch
+            Operator::GlobalGet {
+                global_index: m.remaining_points.as_u32(),
+            },
+            Operator::GlobalGet {
+                global_index: m.cost_scratch.as_u32(),
+            },
+            Operator::I64Sub,
+            Operator::GlobalSet {
+                global_index: m.remaining_points.as_u32(),
+            },
+        ]);
     }
 }
 
@@ -677,6 +883,23 @@ impl FunctionMiddleware for FunctionGatekeeper {
             | Operator::ElemDrop { .. }
             | Operator::TableCopy { .. } => {
                 if self.config.allow_feature_bulk_memory_operations {
+                    // MemoryCopy/MemoryFill/MemoryInit/TableCopy/TableInit all
+                    // pop `(dst, src_or_val, len)` with `len` pushed/popped
+                    // last, i.e. on top of the stack right before the op
+                    // executes. DataDrop/ElemDrop just deactivate a passive
+                    // segment and have no length-dependent runtime cost, so
+                    // the existing flat per-operator Metering cost already
+                    // covers them correctly.
+                    if matches!(
+                        operator,
+                        Operator::MemoryCopy { .. }
+                            | Operator::MemoryFill { .. }
+                            | Operator::MemoryInit { .. }
+                            | Operator::TableCopy { .. }
+                            | Operator::TableInit { .. }
+                    ) {
+                        self.inject_bulk_memory_charge(state);
+                    }
                     state.push_operator(operator);
                     Ok(())
                 } else {
@@ -818,5 +1041,104 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("Bulk memory operation"));
+    }
+
+    /// Builds a `(module (memory 2) (func (export "bulk_copy") (param i32) (memory.copy ...)))`
+    /// instance with `Metering` (flat cost 0, so only our dynamic bulk-memory
+    /// charge affects the gas budget) pushed before
+    /// `Gatekeeper::with_metered_bulk_memory(gas_per_byte)`, exactly as
+    /// `wasm_backend::engine::make_compiling_engine` wires them in production.
+    fn instantiate_metered_bulk_copy(
+        initial_points: u64,
+        gas_per_byte: u64,
+    ) -> (wasmer::Store, wasmer::Instance) {
+        use crate::wasm_backend::metering::Metering;
+        use wasmer::{imports, Instance, Store};
+
+        let wasm = wat::parse_str(
+            r#"
+            (module
+              (memory (export "memory") 2)
+              (func (export "bulk_copy") (param $len i32)
+                (memory.copy (i32.const 0) (i32.const 0) (local.get $len))))
+            "#,
+        )
+        .unwrap();
+
+        let metering = Arc::new(Metering::new(initial_points, |_op: &Operator| -> u64 { 0 }));
+        let gatekeeper = Arc::new(Gatekeeper::with_metered_bulk_memory(gas_per_byte));
+
+        let mut compiler = make_compiler_config();
+        // Order matters: Gatekeeper looks up Metering's exported globals in
+        // its own transform_module_info, which only works if Metering's
+        // already ran (push order == transform_module_info call order).
+        compiler.push_middleware(metering);
+        compiler.push_middleware(gatekeeper);
+
+        let mut store = Store::new(compiler);
+        let module = Module::new(&store, wasm).unwrap();
+        let instance = Instance::new(&mut store, &module, &imports! {}).unwrap();
+        (store, instance)
+    }
+
+    #[test]
+    fn bulk_memory_metering_scales_with_length() {
+        use wasmer::TypedFunction;
+        use wasmer_middlewares::metering::{get_remaining_points, MeteringPoints};
+
+        const INITIAL_POINTS: u64 = 1_000_000;
+        const GAS_PER_BYTE: u64 = 10;
+
+        let (mut store, instance) = instantiate_metered_bulk_copy(INITIAL_POINTS, GAS_PER_BYTE);
+        let bulk_copy: TypedFunction<i32, ()> = instance
+            .exports
+            .get_function("bulk_copy")
+            .unwrap()
+            .typed(&store)
+            .unwrap();
+
+        bulk_copy.call(&mut store, 100).unwrap();
+        assert_eq!(
+            get_remaining_points(&mut store, &instance),
+            MeteringPoints::Remaining(INITIAL_POINTS - 100 * GAS_PER_BYTE),
+            "a 100-byte copy must cost exactly 100 * gas_per_byte, not a flat fee"
+        );
+
+        bulk_copy.call(&mut store, 200).unwrap();
+        assert_eq!(
+            get_remaining_points(&mut store, &instance),
+            MeteringPoints::Remaining(INITIAL_POINTS - 300 * GAS_PER_BYTE),
+            "a second, larger copy must cost proportionally more, confirming this isn't a one-time flat charge"
+        );
+    }
+
+    #[test]
+    fn bulk_memory_metering_enforces_gas_exhaustion() {
+        use wasmer::TypedFunction;
+        use wasmer_middlewares::metering::{get_remaining_points, set_remaining_points, MeteringPoints};
+
+        const GAS_PER_BYTE: u64 = 10;
+        // Only enough for a 50-byte copy (500 points); a 100-byte copy (1000
+        // points) must trap instead of silently under-charging.
+        const BUDGET: u64 = 500;
+
+        let (mut store, instance) = instantiate_metered_bulk_copy(1_000_000, GAS_PER_BYTE);
+        set_remaining_points(&mut store, &instance, BUDGET);
+
+        let bulk_copy: TypedFunction<i32, ()> = instance
+            .exports
+            .get_function("bulk_copy")
+            .unwrap()
+            .typed(&store)
+            .unwrap();
+
+        assert!(
+            bulk_copy.call(&mut store, 100).is_err(),
+            "a copy costing more than the remaining budget must trap, not silently succeed underpriced"
+        );
+        assert_eq!(
+            get_remaining_points(&mut store, &instance),
+            MeteringPoints::Exhausted
+        );
     }
 }

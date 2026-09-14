@@ -80,7 +80,13 @@ impl<'a> ParsedWasm<'a> {
             floats: true,
 
             reference_types: false,
-            bulk_memory: false,
+            // Enabled: cosmwasm-vm's Gatekeeper middleware (wasm_backend/gatekeeper.rs)
+            // now allows bulk-memory operations with length-aware gas metering
+            // (Gatekeeper::with_metered_bulk_memory), so contracts using
+            // memory.copy/memory.fill/memory.init/table.copy/table.init/
+            // data.drop/elem.drop must be allowed to pass static validation
+            // here in order to reach that middleware at all.
+            bulk_memory: true,
             simd: false,
             relaxed_simd: false,
             threads: false,
