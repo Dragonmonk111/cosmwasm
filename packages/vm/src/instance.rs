@@ -16,9 +16,10 @@ use crate::errors::{CommunicationError, VmError, VmResult};
 use crate::imports::{
     do_abort, do_addr_canonicalize, do_addr_humanize, do_addr_validate, do_bls12_381_aggregate_g1,
     do_bls12_381_aggregate_g2, do_bls12_381_hash_to_g1, do_bls12_381_hash_to_g2,
-    do_bls12_381_pairing_equality, do_db_read, do_db_remove, do_db_write, do_debug,
-    do_ed25519_batch_verify, do_ed25519_verify, do_query_chain, do_secp256k1_recover_pubkey,
-    do_secp256k1_verify, do_secp256r1_recover_pubkey, do_secp256r1_verify,
+    do_bls12_381_pairing_equality, do_bn254_add, do_bn254_pairing_equality, do_bn254_scalar_mul,
+    do_db_read, do_db_remove, do_db_write, do_debug, do_ed25519_batch_verify, do_ed25519_verify,
+    do_query_chain, do_secp256k1_recover_pubkey, do_secp256k1_verify,
+    do_secp256r1_recover_pubkey, do_secp256r1_verify,
 };
 #[cfg(feature = "iterator")]
 use crate::imports::{do_db_next, do_db_next_key, do_db_next_value, do_db_scan};
@@ -184,6 +185,23 @@ where
         env_imports.insert(
             "bls12_381_hash_to_g2",
             Function::new_typed_with_env(&mut store, &fe, do_bls12_381_hash_to_g2),
+        );
+
+        // BN254 (alt_bn128) host functions. Mirror Ethereum's ECADD (0x06),
+        // ECMUL (0x07) and ECPAIRING (0x08) precompiles so that existing
+        // Groth16 tooling (snarkjs / circom / gnark) can target the
+        // CosmWasm VM with no adaptation. Gas follows EIP-1108.
+        env_imports.insert(
+            "bn254_add",
+            Function::new_typed_with_env(&mut store, &fe, do_bn254_add),
+        );
+        env_imports.insert(
+            "bn254_scalar_mul",
+            Function::new_typed_with_env(&mut store, &fe, do_bn254_scalar_mul),
+        );
+        env_imports.insert(
+            "bn254_pairing_equality",
+            Function::new_typed_with_env(&mut store, &fe, do_bn254_pairing_equality),
         );
 
         // Verifies message hashes against a signature with a public key, using the secp256k1 ECDSA parametrization.

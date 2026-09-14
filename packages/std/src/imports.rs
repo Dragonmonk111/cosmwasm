@@ -101,6 +101,22 @@ extern "C" {
     /// greater than 1 in case of error.
     fn ed25519_batch_verify(messages_ptr: u32, signatures_ptr: u32, public_keys_ptr: u32) -> u32;
 
+    // -- BN254 (alt_bn128) host functions ----------------------------------
+    //
+    // Mirror the EIP-196/EIP-197 precompiles. Calling on a chain that
+    // does not enable `cosmwasm_2_3` surfaces as a "missing import" error
+    // at contract load time -- the desired behaviour for capability gating.
+    //
+    // Convention: `input_ptr` is a Region; `out_ptr` (where present) is a
+    // pre-allocated Region of the exact output size. Return value is a
+    // u32 status code defined alongside `do_bn254_*` in cosmwasm-vm.
+    #[cfg(feature = "cosmwasm_2_3")]
+    fn bn254_add(input_ptr: u32, out_ptr: u32) -> u32;
+    #[cfg(feature = "cosmwasm_2_3")]
+    fn bn254_scalar_mul(input_ptr: u32, out_ptr: u32) -> u32;
+    #[cfg(feature = "cosmwasm_2_3")]
+    fn bn254_pairing_equality(input_ptr: u32) -> u32;
+
     /// Writes a debug message (UFT-8 encoded) to the host for debugging purposes.
     /// The host is free to log or process this in any way it considers appropriate.
     /// In production environments it is expected that those messages are discarded.
@@ -701,6 +717,53 @@ impl Api for ExternalApi {
         }
     }
 
+    #[cfg(feature = "cosmwasm_2_3")]
+    fn bn254_add(&self, input: &[u8]) -> Result<[u8; 64], VerificationError> {
+        if input.len() != 128 {
+            return Err(VerificationError::GenericErr);
+        }
+        let send_input = Region::from_slice(input);
+        let out: [u8; 64] = [0; 64];
+        let recv_out = Region::from_slice(&out);
+
+        let result = unsafe { bn254_add(send_input.as_ptr() as u32, recv_out.as_ptr() as u32) };
+        match result {
+            0 => Ok(out),
+            code => Err(bn254_error_from_code(code)),
+        }
+    }
+
+    #[cfg(feature = "cosmwasm_2_3")]
+    fn bn254_scalar_mul(&self, input: &[u8]) -> Result<[u8; 64], VerificationError> {
+        if input.len() != 96 {
+            return Err(VerificationError::GenericErr);
+        }
+        let send_input = Region::from_slice(input);
+        let out: [u8; 64] = [0; 64];
+        let recv_out = Region::from_slice(&out);
+
+        let result =
+            unsafe { bn254_scalar_mul(send_input.as_ptr() as u32, recv_out.as_ptr() as u32) };
+        match result {
+            0 => Ok(out),
+            code => Err(bn254_error_from_code(code)),
+        }
+    }
+
+    #[cfg(feature = "cosmwasm_2_3")]
+    fn bn254_pairing_equality(&self, input: &[u8]) -> Result<bool, VerificationError> {
+        if input.len() % 192 != 0 {
+            return Err(VerificationError::GenericErr);
+        }
+        let send_input = Region::from_slice(input);
+        let result = unsafe { bn254_pairing_equality(send_input.as_ptr() as u32) };
+        match result {
+            0 => Ok(true),
+            1 => Ok(false),
+            code => Err(bn254_error_from_code(code)),
+        }
+    }
+
     fn debug(&self, message: &str) {
         // keep the boxes in scope, so we free it at the end (don't cast to pointers same line as Region::from_slice)
         let region = Region::from_slice(message.as_bytes());
@@ -748,4 +811,15 @@ pub fn handle_panic(message: &str) {
     let region = Region::from_slice(message.as_bytes());
     let region_ptr = region.as_ptr() as u32;
     unsafe { abort(region_ptr) };
+}
+
+/// Maps the u32 status codes returned by the VM's `do_bn254_*` host
+/// functions to `VerificationError`. The code values are defined in
+/// `cosmwasm-vm`'s `imports.rs` next to the host functions.
+#[cfg(feature = "cosmwasm_2_3")]
+fn bn254_error_from_code(code: u32) -> VerificationError {
+    // v2.3.2's VerificationError has no message-carrying generic variant,
+    // so we preserve the host status code via `unknown_err` — the contract
+    // can still log/match on the numeric code.
+    VerificationError::unknown_err(code)
 }

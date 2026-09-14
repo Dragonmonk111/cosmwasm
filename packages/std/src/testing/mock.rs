@@ -270,6 +270,22 @@ impl Api for MockApi {
         )?)
     }
 
+    #[cfg(feature = "cosmwasm_2_3")]
+    fn bn254_add(&self, input: &[u8]) -> Result<[u8; 64], VerificationError> {
+        cosmwasm_crypto_bn254::bn254_add(input).map_err(|_| VerificationError::GenericErr)
+    }
+
+    #[cfg(feature = "cosmwasm_2_3")]
+    fn bn254_scalar_mul(&self, input: &[u8]) -> Result<[u8; 64], VerificationError> {
+        cosmwasm_crypto_bn254::bn254_scalar_mul(input).map_err(|_| VerificationError::GenericErr)
+    }
+
+    #[cfg(feature = "cosmwasm_2_3")]
+    fn bn254_pairing_equality(&self, input: &[u8]) -> Result<bool, VerificationError> {
+        cosmwasm_crypto_bn254::bn254_pairing_equality(input)
+            .map_err(|_| VerificationError::GenericErr)
+    }
+
     fn debug(&self, #[allow(unused)] message: &str) {
         println!("{message}");
     }
