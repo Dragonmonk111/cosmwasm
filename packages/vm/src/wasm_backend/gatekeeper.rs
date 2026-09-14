@@ -118,7 +118,15 @@ impl Gatekeeper {
             config: GatekeeperConfig {
                 allow_floats: true,
                 allow_feature_bulk_memory_operations: true,
-                allow_feature_reference_types: false,
+                // rustc >=1.87 emits reference-types for wasm32 by default and
+                // the precompiled std objects carry it even with
+                // -C target-feature=-reference-types, so contracts built with a
+                // modern toolchain need these ops allowed. The upstream
+                // wasmparser Validator still rejects tail-call and
+                // function-reference ops (tail_call / function_references are
+                // disabled in parsed_wasm.rs), so only the reference-types
+                // proposal reaches this gate.
+                allow_feature_reference_types: true,
                 allow_feature_simd: false,
                 allow_feature_exception_handling: false,
                 allow_feature_threads: false,

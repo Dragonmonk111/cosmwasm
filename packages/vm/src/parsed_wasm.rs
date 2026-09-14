@@ -79,7 +79,14 @@ impl<'a> ParsedWasm<'a> {
             multi_value: true,
             floats: true,
 
-            reference_types: false,
+            // Enabled: rustc >=1.87 emits reference-types (funcref tables /
+            // the reference-types element-section encoding) for wasm32 by
+            // default, and `-C target-feature=-reference-types` does not fully
+            // suppress it because the precompiled std objects still carry it.
+            // The Gatekeeper permits these ops under standard metering.
+            // tail_call / function_references stay disabled below, so only the
+            // reference-types proposal is accepted.
+            reference_types: true,
             // Enabled: cosmwasm-vm's Gatekeeper middleware (wasm_backend/gatekeeper.rs)
             // now allows bulk-memory operations with length-aware gas metering
             // (Gatekeeper::with_metered_bulk_memory), so contracts using
