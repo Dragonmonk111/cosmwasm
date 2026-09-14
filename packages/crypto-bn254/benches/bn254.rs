@@ -83,46 +83,56 @@ fn bench_scalar_mul(c: &mut Criterion) {
     });
 }
 
-fn bench_pairing_groth16_shape(c: &mut Criterion) {
-    // 3 pairs = typical Groth16 verification shape.
-    // We build e(aG1, bG2) · e(cG1, dG2) · e(-(ab+cd)G1, G2) = 1 so the
-    // check returns true — mirrors the hot path of a successful proof.
-    let a = Fr::from(7u64);
-    let b = Fr::from(11u64);
-    let c_sc = Fr::from(13u64);
-    let d = Fr::from(17u64);
-    let close = -(a * b + c_sc * d);
-
+/// Build a valid `n`-pair input whose product equals 1 in Gt, so the check
+/// returns true (the hot path of a successful proof). We use
+/// e(a_i·G1, b_i·G2) for the first n-1 pairs and close the product with a
+/// final e(-(Σ a_i·b_i)·G1, G2).
+fn pairing_input(n: usize) -> Vec<u8> {
     let g1 = G1Affine::generator();
     let g2 = G2Affine::generator();
 
-    let p1 = (g1.into_group() * a).into_affine();
-    let q1 = (g2.into_group() * b).into_affine();
-    let p2 = (g1.into_group() * c_sc).into_affine();
-    let q2 = (g2.into_group() * d).into_affine();
-    let p3 = (g1.into_group() * close).into_affine();
-    let q3 = g2;
+    // Distinct non-trivial scalars per pair.
+    let a: [u64; 4] = [7, 13, 19, 29];
+    let b: [u64; 4] = [11, 17, 23, 31];
 
-    let mut input = [0u8; 3 * PAIR_BYTES];
-    let slots = [(p1, q1), (p2, q2), (p3, q3)];
-    for (i, (g1p, g2p)) in slots.iter().enumerate() {
+    let mut acc = Fr::from(0u64);
+    let mut pairs: Vec<(G1Affine, G2Affine)> = Vec::with_capacity(n);
+    for i in 0..n.saturating_sub(1) {
+        let ai = Fr::from(a[i]);
+        let bi = Fr::from(b[i]);
+        acc += ai * bi;
+        pairs.push((
+            (g1.into_group() * ai).into_affine(),
+            (g2.into_group() * bi).into_affine(),
+        ));
+    }
+    // Closing pair brings the product to 1.
+    pairs.push(((g1.into_group() * (-acc)).into_affine(), g2));
+
+    let mut input = vec![0u8; n * PAIR_BYTES];
+    for (i, (g1p, g2p)) in pairs.iter().enumerate() {
         let off = i * PAIR_BYTES;
         input[off..off + G1_BYTES].copy_from_slice(&encode_g1(g1p));
         input[off + G1_BYTES..off + PAIR_BYTES].copy_from_slice(&encode_g2(g2p));
     }
-
-    c.bench_function("bn254_pairing_equality (3 pairs, Groth16 shape)", |b_c| {
-        b_c.iter(|| {
-            let ok = bn254_pairing_equality(&input).unwrap();
-            assert!(ok);
-        });
-    });
+    input
 }
 
-criterion_group!(
-    benches,
-    bench_add,
-    bench_scalar_mul,
-    bench_pairing_groth16_shape
-);
+fn bench_pairing(c: &mut Criterion) {
+    // Sweep pair counts so we can linear-fit base + per-pair for the
+    // `pairing_cost(n) = base + n·per_pair` gas model. Groth16 uses 3–4 pairs.
+    let mut group = c.benchmark_group("bn254_pairing_equality");
+    for n in [1usize, 2, 3, 4] {
+        let input = pairing_input(n);
+        group.bench_function(format!("{n} pairs"), |b_c| {
+            b_c.iter(|| {
+                let ok = bn254_pairing_equality(&input).unwrap();
+                assert!(ok);
+            });
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, bench_add, bench_scalar_mul, bench_pairing);
 criterion_main!(benches);
