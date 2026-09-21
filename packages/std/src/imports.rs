@@ -26,6 +26,16 @@ const HUMAN_ADDRESS_BUFFER_LENGTH: usize = 90;
 // This interface will compile into required Wasm imports.
 // A complete documentation those functions is available in the VM that provides them:
 // https://github.com/CosmWasm/cosmwasm/blob/v1.0.0-beta/packages/vm/src/instance.rs#L89-L206
+//
+// The explicit import module is required on modern toolchains: newer rust-lld
+// no longer turns bare extern "C" declarations into implicit "env" imports
+// (wasm-ld --allow-undefined behavior removed), which made every contract
+// fail to link with `undefined symbol: db_read` (and every other host
+// function). The VM registers these under the "env" namespace
+// (packages/vm/src/instance.rs), so this is the exact match. See the
+// rust-lang tracking issue #52090 and near/near-sdk-rs#1550 for the same fix
+// in other ecosystems.
+#[cfg_attr(target_arch = "wasm32", link(wasm_import_module = "env"))]
 extern "C" {
 
     fn abort(source_ptr: u32);
