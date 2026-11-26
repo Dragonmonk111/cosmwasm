@@ -60,6 +60,13 @@ const MAX_LENGTH_ED25519_MESSAGE: usize = 128 * 1024;
 /// larger number of signatures, let us know.
 const MAX_COUNT_ED25519_BATCH: usize = 256;
 
+/// MAYO-2 (NIST PQ Level 1) signature length in bytes.
+const MAYO2_SIGNATURE_LEN: usize = 186;
+/// MAYO-2 compact public key length in bytes.
+const MAYO2_PUBKEY_LEN: usize = 4912;
+/// Max length of a MAYO message in bytes — same bound as ed25519.
+const MAX_LENGTH_MAYO_MESSAGE: usize = 128 * 1024;
+
 /// Max length for a debug message
 const MAX_LENGTH_DEBUG: usize = 2 * MI;
 
@@ -791,6 +798,45 @@ pub fn do_ed25519_verify<A: BackendApi + 'static, S: Storage + 'static, Q: Queri
     Ok(code)
 }
 
+/// Return code (error code) for a valid MAYO signature
+const MAYO_VERIFY_CODE_VALID: u32 = 0;
+
+/// Return code (error code) for an invalid MAYO signature or malformed inputs
+const MAYO_VERIFY_CODE_INVALID: u32 = 1;
+
+/// Verifies a MAYO-2 post-quantum signature (NIST Level 1, multivariate).
+/// JunoClaw extension: contracts checking external signatures (consent,
+/// device attestations, session keys) must require this in addition to a
+/// classical check — classical-only verification is forgeable by a
+/// quantum adversary.
+pub fn do_mayo_verify<A: BackendApi + 'static, S: Storage + 'static, Q: Querier + 'static>(
+    mut env: FunctionEnvMut<Environment<A, S, Q>>,
+    message_ptr: u32,
+    signature_ptr: u32,
+    pubkey_ptr: u32,
+) -> VmResult<u32> {
+    let (data, mut store) = env.data_and_store_mut();
+
+    charge_host_call_gas(data, &mut store)?;
+
+    let message = read_region(data, &mut store, message_ptr, MAX_LENGTH_MAYO_MESSAGE)?;
+    let signature = read_region(data, &mut store, signature_ptr, MAYO2_SIGNATURE_LEN)?;
+    let pubkey = read_region(data, &mut store, pubkey_ptr, MAYO2_PUBKEY_LEN)?;
+
+    let gas_info = GasInfo::with_cost(data.gas_config.mayo_verify_cost);
+    process_gas_info(data, &mut store, gas_info)?;
+
+    let valid = junoclaw_mayo_verify::verify::<junoclaw_mayo_verify::Mayo2>(
+        &message, &signature, &pubkey,
+    )
+    .unwrap_or(false);
+    Ok(if valid {
+        MAYO_VERIFY_CODE_VALID
+    } else {
+        MAYO_VERIFY_CODE_INVALID
+    })
+}
+
 pub fn do_ed25519_batch_verify<
     A: BackendApi + 'static,
     S: Storage + 'static,
@@ -1222,6 +1268,7 @@ mod tests {
                 "secp256r1_recover_pubkey" => Function::new_typed(&mut store, |_a: u32, _b: u32, _c: u32| -> u64 { 0 }),
                 "ed25519_verify" => Function::new_typed(&mut store, |_a: u32, _b: u32, _c: u32| -> u32 { 0 }),
                 "ed25519_batch_verify" => Function::new_typed(&mut store, |_a: u32, _b: u32, _c: u32| -> u32 { 0 }),
+                "mayo_verify" => Function::new_typed(&mut store, |_a: u32, _b: u32, _c: u32| -> u32 { 0 }),
                 "debug" => Function::new_typed(&mut store, |_a: u32| {}),
                 "abort" => Function::new_typed(&mut store, |_a: u32| {}),
             },

@@ -313,6 +313,27 @@ pub trait Api {
         public_keys: &[&[u8]],
     ) -> Result<bool, VerificationError>;
 
+    /// Verifies a message against a signature with a public key, using the
+    /// MAYO-2 post-quantum signature scheme. JunoClaw extension.
+    ///
+    /// Contracts checking external signatures (consent, device attestations,
+    /// session keys) should require this in addition to a classical check —
+    /// classical-only verification is forgeable by a quantum adversary.
+    ///
+    /// Support for MAYO is a JunoClaw VM extension, i.e. we can't add a
+    /// compile time requirement for new function. Any implementation of the
+    /// Api trait which does not implement this function but tries to call it
+    /// will panic at runtime.
+    #[allow(unused_variables)]
+    fn mayo_verify(
+        &self,
+        message: &[u8],
+        signature: &[u8],
+        public_key: &[u8],
+    ) -> Result<bool, VerificationError> {
+        unimplemented!()
+    }
+
     /// BN254 (alt_bn128) G1 point addition. Ethereum ECADD equivalent.
     ///
     /// Input is 128 bytes (two 64-byte G1 points, big-endian `x || y` per

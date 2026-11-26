@@ -55,6 +55,8 @@ pub struct GasConfig {
     pub bls12_381_hash_to_g2_cost: u64,
     /// bls12-381 pairing equality check cost
     pub bls12_381_pairing_equality_cost: LinearGasCost,
+    /// MAYO-2 post-quantum signature verification cost (JunoClaw extension)
+    pub mayo_verify_cost: u64,
     /// cost for reading memory regions <= 8MB
     pub read_region_small_cost: LinearGasCost,
     /// cost for reading memory regions > 8MB
@@ -90,6 +92,9 @@ impl Default for GasConfig {
                 base: 36 * GAS_PER_US,
                 per_item: 10 * GAS_PER_US,
             },
+            // MAYO-2 verify: ~400 µs conservative estimate pending benchmarks
+            // (pure-Rust multivariate verify; PK expansion dominates)
+            mayo_verify_cost: 400 * GAS_PER_US,
             // just assume the production machines have more than 4 cores, so we can half that
             bls12_381_aggregate_g1_cost: LinearGasCost {
                 base: 136 * GAS_PER_US / 2,

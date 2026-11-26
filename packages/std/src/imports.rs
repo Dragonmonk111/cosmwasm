@@ -105,6 +105,12 @@ extern "C" {
     /// greater than 1 in case of error.
     fn ed25519_verify(message_ptr: u32, signature_ptr: u32, public_key_ptr: u32) -> u32;
 
+    /// Verifies a message against a signature with a public key, using the
+    /// MAYO-2 post-quantum signature scheme. JunoClaw extension.
+    /// Returns 0 on verification success, 1 on verification failure or
+    /// malformed input.
+    fn mayo_verify(message_ptr: u32, signature_ptr: u32, public_key_ptr: u32) -> u32;
+
     /// Verifies a batch of messages against a batch of signatures and public keys, using the
     /// ed25519 EdDSA scheme.
     /// Returns 0 on verification success, 1 on verification failure, and values
@@ -691,6 +697,27 @@ impl Api for ExternalApi {
             4 => Err(VerificationError::InvalidSignatureFormat),
             5 => Err(VerificationError::InvalidPubkeyFormat),
             10 => Err(VerificationError::GenericErr),
+            error_code => Err(VerificationError::unknown_err(error_code)),
+        }
+    }
+
+    fn mayo_verify(
+        &self,
+        message: &[u8],
+        signature: &[u8],
+        public_key: &[u8],
+    ) -> Result<bool, VerificationError> {
+        let msg_send = Region::from_slice(message);
+        let msg_send_ptr = msg_send.as_ptr() as u32;
+        let sig_send = Region::from_slice(signature);
+        let sig_send_ptr = sig_send.as_ptr() as u32;
+        let pubkey_send = Region::from_slice(public_key);
+        let pubkey_send_ptr = pubkey_send.as_ptr() as u32;
+
+        let result = unsafe { mayo_verify(msg_send_ptr, sig_send_ptr, pubkey_send_ptr) };
+        match result {
+            0 => Ok(true),
+            1 => Ok(false),
             error_code => Err(VerificationError::unknown_err(error_code)),
         }
     }

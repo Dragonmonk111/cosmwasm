@@ -18,7 +18,7 @@ use crate::imports::{
     do_bls12_381_aggregate_g2, do_bls12_381_hash_to_g1, do_bls12_381_hash_to_g2,
     do_bls12_381_pairing_equality, do_bn254_add, do_bn254_pairing_equality, do_bn254_scalar_mul,
     do_db_read, do_db_remove, do_db_write, do_debug, do_ed25519_batch_verify, do_ed25519_verify,
-    do_query_chain, do_secp256k1_recover_pubkey, do_secp256k1_verify,
+    do_mayo_verify, do_query_chain, do_secp256k1_recover_pubkey, do_secp256k1_verify,
     do_secp256r1_recover_pubkey, do_secp256r1_verify,
 };
 #[cfg(feature = "iterator")]
@@ -246,6 +246,15 @@ where
         env_imports.insert(
             "ed25519_batch_verify",
             Function::new_typed_with_env(&mut store, &fe, do_ed25519_batch_verify),
+        );
+
+        // Verifies a message against a signature with a public key, using the
+        // MAYO-2 post-quantum signature scheme (JunoClaw extension).
+        // Returns 0 on verification success, 1 on failure or malformed input.
+        // Ownership of input pointers is not transferred to the host.
+        env_imports.insert(
+            "mayo_verify",
+            Function::new_typed_with_env(&mut store, &fe, do_mayo_verify),
         );
 
         // Allows the contract to emit debug logs that the host can either process or ignore.
