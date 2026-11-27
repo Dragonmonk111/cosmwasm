@@ -109,6 +109,11 @@ extern "C" {
     /// MAYO-2 post-quantum signature scheme. JunoClaw extension.
     /// Returns 0 on verification success, 1 on verification failure or
     /// malformed input.
+    /// Calling on a chain that does not implement this import surfaces as a
+    /// "missing import" error at contract load time, so it is gated behind
+    /// the `mayo_verify` feature to keep default builds deployable on
+    /// chains without the host function.
+    #[cfg(feature = "mayo_verify")]
     fn mayo_verify(message_ptr: u32, signature_ptr: u32, public_key_ptr: u32) -> u32;
 
     /// Verifies a batch of messages against a batch of signatures and public keys, using the
@@ -701,6 +706,7 @@ impl Api for ExternalApi {
         }
     }
 
+    #[cfg(feature = "mayo_verify")]
     fn mayo_verify(
         &self,
         message: &[u8],

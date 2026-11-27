@@ -57,6 +57,10 @@ cosmwasm_2_2 = ["cosmwasm_2_1"]
 # It adds the BN254 (alt_bn128) host functions `bn254_add`, `bn254_scalar_mul`
 # and `bn254_pairing_equality` (EIP-196/197/1108 semantics).
 cosmwasm_2_3 = ["cosmwasm_2_2", "dep:cosmwasm-crypto-bn254"]
+# JunoClaw extension: enables `Api::mayo_verify`, which requires the host
+# chain to implement the `env.mayo_verify` import. Off by default so that
+# contracts stay deployable on chains without the host function.
+mayo_verify = []
 
 [dependencies]
 base64 = "0.22.0"
